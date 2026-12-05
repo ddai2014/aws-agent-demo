@@ -50,7 +50,8 @@ def main():
     sfn_role = role(PREFIX + "-sfn-role", "states.amazonaws.com", policy)
     branches = []
     for cat in ("security", "reliability", "cost"):
-        branches.append({"StartAt": "Review", "States": {"Review": {
+        state_name = f"Review_{cat.capitalize()}"
+        branches.append({"StartAt": state_name, "States": {state_name: {
             "Type": "Task", "Resource": "arn:aws:states:::lambda:invoke",
             "Parameters": {"FunctionName": arns[cat], "Payload.$": "$"},
             "OutputPath": "$.Payload", "Retry": [{"ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException"], "IntervalSeconds": 2, "MaxAttempts": 2, "BackoffRate": 2}], "End": True}}})
