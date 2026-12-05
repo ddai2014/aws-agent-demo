@@ -1,0 +1,196 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Travel Buddy AgentCore demo support resources - Cognito and mock Travel Deals API.
+
+Resources:
+  TravelBuddyUserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: travel-buddy-demo-users
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 10
+          RequireUppercase: true
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireSymbols: true
+      UsernameConfiguration:
+        CaseSensitive: false
+
+  TravelBuddyUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: travel-buddy-demo-client
+      UserPoolId: !Ref TravelBuddyUserPool
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_PASSWORD_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+      PreventUserExistenceErrors: ENABLED
+      AccessTokenValidity: 60
+      TokenValidityUnits:
+        AccessToken: minutes
+
+  TravelApiLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+
+  TravelApiFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: travel-buddy-demo-api
+      Runtime: python3.12
+      Handler: index.handler
+      Role: !GetAtt TravelApiLambdaRole.Arn
+      Timeout: 10
+      Code:
+        ZipFile: |
+          import json
+
+          DESTINATIONS = [
+              {"city":"Lisbon","country":"Portugal","styles":["food","culture","coast","city"],"budget":"medium","bestFor":"walkable neighborhoods, pastries, viewpoints and day trips"},
+              {"city":"Kyoto","country":"Japan","styles":["culture","food","history","city"],"budget":"medium","bestFor":"temples, gardens, traditional neighborhoods and seasonal scenery"},
+              {"city":"Reykjavik","country":"Iceland","styles":["nature","adventure","road-trip"],"budget":"high","bestFor":"waterfalls, geothermal landscapes and northern lights"},
+              {"city":"San Diego","country":"USA","styles":["beach","food","family","relaxed"],"budget":"medium","bestFor":"beaches, tacos, parks and easy-going weather"},
+              {"city":"San Jose","country":"Costa Rica","styles":["nature","beach","adventure","wildlife"],"budget":"medium","bestFor":"rainforest, wildlife, volcanoes and beach extensions"},
+              {"city":"Montreal","country":"Canada","styles":["food","culture","city","music"],"budget":"medium","bestFor":"restaurants, festivals, neighborhoods and architecture"}
+          ]
+
+          def response(status, body):
+              return {
+                  "statusCode": status,
+                  "headers": {"Content-Type": "application/json"},
+                  "body": json.dumps(body)
+              }
+
+          def handler(event, context):
+              path = event.get("resource") or event.get("path") or ""
+              method = event.get("httpMethod", "GET")
+
+              if path.endswith("/destinations") and method == "GET":
+                  q = event.get("queryStringParameters") or {}
+                  style = (q.get("style") or "").lower()
+                  budget = (q.get("budget") or "").lower()
+                  matches = []
+                  for d in DESTINATIONS:
+                      if style and style not in d["styles"]:
+                          continue
+                      if budget and budget != d["budget"]:
+                          continue
+                      matches.append(d)
+                  return response(200, {"demo": True, "destinations": matches[:4]})
+
+              if path.endswith("/quote") and method == "POST":
+                  body = json.loads(event.get("body") or "{}")
+                  days = max(1, int(body.get("days", 4)))
+                  travelers = max(1, int(body.get("travelers", 1)))
+                  hotel = float(body.get("hotelNightly", 180))
+                  food = float(body.get("foodPerPersonPerDay", 65))
+                  activities = float(body.get("activitiesPerPersonPerDay", 50))
+                  local_transport = float(body.get("localTransportPerDay", 30))
+                  rooms = max(1, (travelers + 1) // 2)
+                  total = (hotel * max(days - 1, 1) * rooms) + ((food + activities) * days * travelers) + (local_transport * days)
+                  return response(200, {
+                      "demo": True,
+                      "currency": "USD",
+                      "days": days,
+                      "travelers": travelers,
+                      "estimatedGroundCost": round(total, 2),
+                      "note": "Synthetic estimate; airfare is not included."
+                  })
+
+              return response(404, {"message": "Not found"})
+
+  TravelDealsApi:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: travel-buddy-demo-api
+      Description: Synthetic travel-deals API for AgentCore Gateway demo.
+      EndpointConfiguration:
+        Types: [REGIONAL]
+
+  DestinationsResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref TravelDealsApi
+      ParentId: !GetAtt TravelDealsApi.RootResourceId
+      PathPart: destinations
+
+  DestinationsGet:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref TravelDealsApi
+      ResourceId: !Ref DestinationsResource
+      HttpMethod: GET
+      AuthorizationType: NONE
+      RequestParameters:
+        method.request.querystring.style: false
+        method.request.querystring.budget: false
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${TravelApiFunction.Arn}/invocations
+
+  QuoteResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref TravelDealsApi
+      ParentId: !GetAtt TravelDealsApi.RootResourceId
+      PathPart: quote
+
+  QuotePost:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref TravelDealsApi
+      ResourceId: !Ref QuoteResource
+      HttpMethod: POST
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${TravelApiFunction.Arn}/invocations
+
+  TravelApiDeployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn:
+      - DestinationsGet
+      - QuotePost
+    Properties:
+      RestApiId: !Ref TravelDealsApi
+
+  TravelApiStage:
+    Type: AWS::ApiGateway::Stage
+    Properties:
+      RestApiId: !Ref TravelDealsApi
+      DeploymentId: !Ref TravelApiDeployment
+      StageName: demo
+
+  AllowApiInvokeLambda:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref TravelApiFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${TravelDealsApi}/*/*/*
+
+Outputs:
+  UserPoolId:
+    Value: !Ref TravelBuddyUserPool
+  UserPoolClientId:
+    Value: !Ref TravelBuddyUserPoolClient
+  CognitoDiscoveryUrl:
+    Value: !Sub https://cognito-idp.${AWS::Region}.amazonaws.com/${TravelBuddyUserPool}/.well-known/openid-configuration
+  TravelApiId:
+    Value: !Ref TravelDealsApi
+  TravelApiStage:
+    Value: demo
+  TravelApiBaseUrl:
+    Value: !Sub https://${TravelDealsApi}.execute-api.${AWS::Region}.amazonaws.com/demo
